@@ -150,7 +150,7 @@ std::string DataContext::GetLineString(const DataRange& clipped_range,
     }
     for (size_t index = 0; index < line_range.GetLength(); ++index) {
       char cbyte = cbytes[index];
-      if (isprint(cbyte)) {
+      if (isprint(static_cast<unsigned char>(cbyte))) {
         ss << cbyte;
       } else {
         ss << "\\x" << ByteData::Byte2Hex(cbyte);
