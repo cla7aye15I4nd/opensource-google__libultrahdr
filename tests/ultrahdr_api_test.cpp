@@ -546,6 +546,42 @@ TEST_F(UltraHdrApiTest, RoutingProbeRejectsInvalidInputAndOrdinaryJpeg) {
   EXPECT_EQ(uhdr_is_supported_gainmap_image(truncated_jpeg, sizeof truncated_jpeg), 0);
 }
 
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(hwaddress_sanitizer) || \
+    __has_feature(memory_sanitizer) || __has_feature(thread_sanitizer)
+#define UHDR_TEST_SANITIZER_ALLOCATOR 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_HWADDRESS__) || defined(__SANITIZE_THREAD__)
+#define UHDR_TEST_SANITIZER_ALLOCATOR 1
+#endif
+
+// A C++ exception must not leave the C API: a failed allocation is returned as an error.
+TEST(UltraHdrApiExceptionTest, DecoderSetImageReturnsAllocationFailure) {
+#if !(defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND))
+  GTEST_SKIP() << "built without C++ exceptions";
+#elif defined(UHDR_TEST_SANITIZER_ALLOCATOR)
+  GTEST_SKIP() << "sanitizer allocators abort on a failed allocation instead of throwing";
+#else
+  uhdr_codec_private_t* dec = uhdr_create_decoder();
+  ASSERT_NE(dec, nullptr);
+  uint8_t byte = 0;
+  uhdr_compressed_image_t img;
+  img.data = &byte;
+  // uhdr_dec_set_image() copies the image; a copy of this size cannot be allocated, so the
+  // allocation fails before any byte is read.
+  img.data_sz = std::numeric_limits<size_t>::max();
+  img.capacity = img.data_sz;
+  img.cg = UHDR_CG_UNSPECIFIED;
+  img.ct = UHDR_CT_UNSPECIFIED;
+  img.range = UHDR_CR_UNSPECIFIED;
+  EXPECT_EQ(uhdr_dec_set_image(dec, &img).error_code, UHDR_CODEC_MEM_ERROR);
+  // The context did not receive an image.
+  EXPECT_EQ(uhdr_dec_probe(dec).error_code, UHDR_CODEC_INVALID_OPERATION);
+  uhdr_release_decoder(dec);
+#endif
+}
+
 TEST_F(UltraHdrApiTest, InvalidCompressedImageIntentDoesNotMutateEncoder) {
   uhdr_codec_private_t* enc = uhdr_create_encoder();
   ASSERT_NE(enc, nullptr);

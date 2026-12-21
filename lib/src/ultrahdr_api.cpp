@@ -12,8 +12,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <utility>
 
 #include "ultrahdr_api.h"
@@ -838,6 +840,40 @@ int inspect_gainmap_image_for_c_api(const void* data, size_t size) {
 #endif
 }
 
+uhdr_error_info_t exception_status(uhdr_codec_err_t error_code, const char* what) {
+  uhdr_error_info_t status;
+  status.error_code = error_code;
+  status.has_detail = 1;
+  snprintf(status.detail, sizeof status.detail, "%s", what);
+  return status;
+}
+
+// Runs fn() and returns its status. A C++ exception thrown by fn() (such as std::bad_alloc) is
+// returned as an error instead: it must not leave the C API, where a C caller cannot handle it and
+// the unwinder may be unable to pass the caller's frames, which ends in std::terminate(). If
+// saved_status is not null, the error is also stored there, for the calls that keep the status of
+// a call that has switched the context to its end state.
+template <typename Fn>
+uhdr_error_info_t call_catching_exceptions(Fn&& fn, uhdr_error_info_t* saved_status = nullptr) {
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS) || defined(_CPPUNWIND)
+  uhdr_error_info_t status;
+  try {
+    return fn();
+  } catch (const std::bad_alloc&) {
+    status = exception_status(UHDR_CODEC_MEM_ERROR, "memory allocation failed");
+  } catch (const std::exception& e) {
+    status = exception_status(UHDR_CODEC_UNKNOWN_ERROR, e.what());
+  } catch (...) {
+    status = exception_status(UHDR_CODEC_UNKNOWN_ERROR, "unknown exception");
+  }
+  if (saved_status != nullptr) *saved_status = status;
+  return status;
+#else
+  (void)saved_status;
+  return fn();
+#endif
+}
+
 }  // namespace
 
 uhdr_codec_private::~uhdr_codec_private() {
@@ -923,10 +959,17 @@ uhdr_error_info_t uhdr_enc_validate_and_set_compressed_img(uhdr_codec_private_t*
 }
 
 uhdr_codec_private_t* uhdr_create_encoder(void) {
-  uhdr_encoder_private* handle = new uhdr_encoder_private();
-
-  if (handle != nullptr) {
-    uhdr_reset_encoder(handle);
+  uhdr_encoder_private* handle = nullptr;
+  uhdr_error_info_t status = call_catching_exceptions([&] {
+    handle = new (std::nothrow) uhdr_encoder_private();
+    if (handle != nullptr) {
+      uhdr_reset_encoder(handle);
+    }
+    return g_no_error;
+  });
+  if (status.error_code != UHDR_CODEC_OK) {
+    delete handle;
+    return nullptr;
   }
   return handle;
 }
@@ -1163,8 +1206,9 @@ uhdr_error_info_t uhdr_enc_set_target_display_peak_brightness(uhdr_codec_private
   return status;
 }
 
-uhdr_error_info_t uhdr_enc_set_raw_image(uhdr_codec_private_t* enc, uhdr_raw_image_t* img,
-                                         uhdr_img_label_t intent) {
+static uhdr_error_info_t uhdr_enc_set_raw_image_impl(uhdr_codec_private_t* enc,
+                                                     uhdr_raw_image_t* img,
+                                                     uhdr_img_label_t intent) {
   uhdr_error_info_t status = g_no_error;
 
   if (dynamic_cast<uhdr_encoder_private*>(enc) == nullptr) {
@@ -1381,6 +1425,11 @@ uhdr_error_info_t uhdr_enc_set_raw_image(uhdr_codec_private_t* enc, uhdr_raw_ima
   return status;
 }
 
+uhdr_error_info_t uhdr_enc_set_raw_image(uhdr_codec_private_t* enc, uhdr_raw_image_t* img,
+                                         uhdr_img_label_t intent) {
+  return call_catching_exceptions([&] { return uhdr_enc_set_raw_image_impl(enc, img, intent); });
+}
+
 uhdr_error_info_t uhdr_enc_set_compressed_image(uhdr_codec_private_t* enc,
                                                 uhdr_compressed_image_t* img,
                                                 uhdr_img_label_t intent) {
@@ -1395,7 +1444,8 @@ uhdr_error_info_t uhdr_enc_set_compressed_image(uhdr_codec_private_t* enc,
     return status;
   }
 
-  return uhdr_enc_validate_and_set_compressed_img(enc, img, intent);
+  return call_catching_exceptions(
+      [&] { return uhdr_enc_validate_and_set_compressed_img(enc, img, intent); });
 }
 
 uhdr_error_info_t uhdr_enc_set_gainmap_image(uhdr_codec_private_t* enc,
@@ -1404,7 +1454,8 @@ uhdr_error_info_t uhdr_enc_set_gainmap_image(uhdr_codec_private_t* enc,
   uhdr_error_info_t status = ultrahdr::uhdr_validate_gainmap_metadata_descriptor(metadata);
   if (status.error_code != UHDR_CODEC_OK) return status;
 
-  status = uhdr_enc_validate_and_set_compressed_img(enc, img, UHDR_GAIN_MAP_IMG);
+  status = call_catching_exceptions(
+      [&] { return uhdr_enc_validate_and_set_compressed_img(enc, img, UHDR_GAIN_MAP_IMG); });
   if (status.error_code != UHDR_CODEC_OK) return status;
 
   uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
@@ -1452,7 +1503,8 @@ uhdr_error_info_t uhdr_enc_set_quality(uhdr_codec_private_t* enc, int quality,
   return status;
 }
 
-uhdr_error_info_t uhdr_enc_set_exif_data(uhdr_codec_private_t* enc, uhdr_mem_block_t* exif) {
+static uhdr_error_info_t uhdr_enc_set_exif_data_impl(uhdr_codec_private_t* enc,
+                                                     uhdr_mem_block_t* exif) {
   uhdr_error_info_t status = g_no_error;
 
   if (dynamic_cast<uhdr_encoder_private*>(enc) == nullptr) {
@@ -1490,6 +1542,10 @@ uhdr_error_info_t uhdr_enc_set_exif_data(uhdr_codec_private_t* enc, uhdr_mem_blo
   handle->m_exif = std::move(entry);
 
   return status;
+}
+
+uhdr_error_info_t uhdr_enc_set_exif_data(uhdr_codec_private_t* enc, uhdr_mem_block_t* exif) {
+  return call_catching_exceptions([&] { return uhdr_enc_set_exif_data_impl(enc, exif); });
 }
 
 uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc, uhdr_codec_t media_type) {
@@ -1535,7 +1591,7 @@ uhdr_error_info_t uhdr_enc_set_output_format(uhdr_codec_private_t* enc, uhdr_cod
   return status;
 }
 
-uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
+static uhdr_error_info_t uhdr_encode_impl(uhdr_codec_private_t* enc) {
   if (dynamic_cast<uhdr_encoder_private*>(enc) == nullptr) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -1792,6 +1848,12 @@ uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
   return status;
 }
 
+uhdr_error_info_t uhdr_encode(uhdr_codec_private_t* enc) {
+  uhdr_encoder_private* handle = dynamic_cast<uhdr_encoder_private*>(enc);
+  return call_catching_exceptions([&] { return uhdr_encode_impl(enc); },
+                                  handle != nullptr ? &handle->m_encode_call_status : nullptr);
+}
+
 uhdr_compressed_image_t* uhdr_get_encoded_stream(uhdr_codec_private_t* enc) {
   if (dynamic_cast<uhdr_encoder_private*>(enc) == nullptr) {
     return nullptr;
@@ -1852,6 +1914,7 @@ int is_uhdr_image(void* data, int size) {
   }
 
   uhdr_codec_private_t* obj = uhdr_create_decoder();
+  if (obj == nullptr) return 0;
   uhdr_compressed_image_t uhdr_image;
   uhdr_image.data = data;
   uhdr_image.data_sz = size;
@@ -1874,10 +1937,17 @@ UHDR_EXTERN int uhdr_is_supported_gainmap_image(const void* data, size_t size) {
 }
 
 uhdr_codec_private_t* uhdr_create_decoder(void) {
-  uhdr_decoder_private* handle = new uhdr_decoder_private();
-
-  if (handle != nullptr) {
-    uhdr_reset_decoder(handle);
+  uhdr_decoder_private* handle = nullptr;
+  uhdr_error_info_t status = call_catching_exceptions([&] {
+    handle = new (std::nothrow) uhdr_decoder_private();
+    if (handle != nullptr) {
+      uhdr_reset_decoder(handle);
+    }
+    return g_no_error;
+  });
+  if (status.error_code != UHDR_CODEC_OK) {
+    delete handle;
+    return nullptr;
   }
   return handle;
 }
@@ -1889,7 +1959,8 @@ void uhdr_release_decoder(uhdr_codec_private_t* dec) {
   }
 }
 
-uhdr_error_info_t uhdr_dec_set_image(uhdr_codec_private_t* dec, uhdr_compressed_image_t* img) {
+static uhdr_error_info_t uhdr_dec_set_image_impl(uhdr_codec_private_t* dec,
+                                                 uhdr_compressed_image_t* img) {
   uhdr_error_info_t status = g_no_error;
 
   if (dynamic_cast<uhdr_decoder_private*>(dec) == nullptr) {
@@ -1929,6 +2000,10 @@ uhdr_error_info_t uhdr_dec_set_image(uhdr_codec_private_t* dec, uhdr_compressed_
   handle->m_uhdr_compressed_img->data_sz = img->data_sz;
 
   return status;
+}
+
+uhdr_error_info_t uhdr_dec_set_image(uhdr_codec_private_t* dec, uhdr_compressed_image_t* img) {
+  return call_catching_exceptions([&] { return uhdr_dec_set_image_impl(dec, img); });
 }
 
 uhdr_error_info_t uhdr_dec_set_out_img_format(uhdr_codec_private_t* dec, uhdr_img_fmt_t fmt) {
@@ -2028,7 +2103,7 @@ uhdr_error_info_t uhdr_dec_set_out_max_display_boost(uhdr_codec_private_t* dec,
   return status;
 }
 
-uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
+static uhdr_error_info_t uhdr_dec_probe_impl(uhdr_codec_private_t* dec) {
   if (dynamic_cast<uhdr_decoder_private*>(dec) == nullptr) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -2206,6 +2281,12 @@ uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
   return status;
 }
 
+uhdr_error_info_t uhdr_dec_probe(uhdr_codec_private_t* dec) {
+  uhdr_decoder_private* handle = dynamic_cast<uhdr_decoder_private*>(dec);
+  return call_catching_exceptions([&] { return uhdr_dec_probe_impl(dec); },
+                                  handle != nullptr ? &handle->m_probe_call_status : nullptr);
+}
+
 int uhdr_dec_get_image_width(uhdr_codec_private_t* dec) {
   if (dynamic_cast<uhdr_decoder_private*>(dec) == nullptr) {
     return -1;
@@ -2325,7 +2406,7 @@ uhdr_gainmap_metadata_t* uhdr_dec_get_gainmap_metadata(uhdr_codec_private_t* dec
   return &handle->m_metadata;
 }
 
-uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
+static uhdr_error_info_t uhdr_decode_impl(uhdr_codec_private_t* dec) {
   if (dynamic_cast<uhdr_decoder_private*>(dec) == nullptr) {
     uhdr_error_info_t status;
     status.error_code = UHDR_CODEC_INVALID_PARAM;
@@ -2424,6 +2505,12 @@ uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
   }
 #endif
   return status;
+}
+
+uhdr_error_info_t uhdr_decode(uhdr_codec_private_t* dec) {
+  uhdr_decoder_private* handle = dynamic_cast<uhdr_decoder_private*>(dec);
+  return call_catching_exceptions([&] { return uhdr_decode_impl(dec); },
+                                  handle != nullptr ? &handle->m_decode_call_status : nullptr);
 }
 
 uhdr_raw_image_t* uhdr_get_decoded_image(uhdr_codec_private_t* dec) {
